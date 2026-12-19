@@ -826,6 +826,16 @@ const verifyAdminToken = (req, res, next) => {
                status: 'Success'
            });
 
+           if (payout > bet.amount) {
+               const currency = user.currency === 'XAF' ? 'XAF' : 'KES';
+               await new Notification({
+                   userId: user._id,
+                   title: 'Aviator Win! ✈️',
+                   message: `You cashed out at ${mult.toFixed(2)}x and won ${currency} ${payout}.`,
+                   icon: 'fa-trophy'
+               }).save();
+           }
+
            res.json({ success: true, multiplier: mult, payout, newBalance: user.balance });
        } catch (e) { res.status(500).json({ success: false, message: e.message }); }
    });
@@ -840,6 +850,7 @@ const verifyAdminToken = (req, res, next) => {
            user.balance += parseFloat(amount);
            await user.save();
            await Transaction.create({ userId: user._id, userPhone: user.phone, type: 'Aviator Win', amount: parseFloat(amount), currency: user.currency || 'KES', status: 'Success', method: 'Aviator' });
+           await new Notification({ userId: user._id, title: 'Aviator Win! ✈️', message: `You won ${user.currency || 'KES'} ${parseFloat(amount)} on Aviator.`, icon: 'fa-trophy' }).save();
            res.json({ success: true, newBalance: user.balance });
        } catch (e) { res.status(500).json({ success: false, message: e.message }); }
    });
@@ -1087,6 +1098,20 @@ const verifyAdminToken = (req, res, next) => {
        catch (err) { next(err); }
    });
 
+   app.post('/api/notifications/:id/read', authenticate, async (req, res, next) => {
+       try {
+           await Notification.updateOne({ _id: req.params.id, $or: [{ userId: req.user._id }, { userId: null }] }, { $set: { read: true } });
+           res.json({ success: true });
+       } catch (err) { next(err); }
+   });
+
+   app.post('/api/notifications/read-all', authenticate, async (req, res, next) => {
+       try {
+           await Notification.updateMany({ $or: [{ userId: req.user._id }, { userId: null }], read: false }, { $set: { read: true } });
+           res.json({ success: true });
+       } catch (err) { next(err); }
+   });
+
    app.post('/api/bets/place', authenticate, async (req, res, next) => {
        try {
            let { selections, stake, totalOdds, potentialWin, currency, bookingCode } = req.body;
@@ -1234,7 +1259,6 @@ const verifyAdminToken = (req, res, next) => {
                 return res.status(502).json({ success: false, message: 'Payment gateway failed to send STK push.' });
             }
 
-            sendTelegramMessage(`📲 <b>BEKOBETS DEPOSIT INITIATED</b>\n📱 ${req.user.phone}\n💰 KES ${parsedAmount}\n🧾 ${ref}`);
             res.json({ success: true, message: 'STK Push sent! Check your phone.', newBalance: req.user.balance, refId: ref });
         } catch (error) {
             console.error("Deposit error:", error.message);
