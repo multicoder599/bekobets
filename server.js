@@ -232,6 +232,7 @@ function isCacheFresh(cacheTime, ttl) {
        balance: { type: Number, default: 0 },
        totalBets: { type: Number, default: 0 },
        totalWon: { type: Number, default: 0 },
+       depositBonusGiven: { type: Boolean, default: false },
        currency: { type: String, default: 'KES' },
        oddsFormat: { type: String, default: 'decimal' },
        countryCode: { type: String, default: 'KE' },
@@ -336,6 +337,17 @@ function isCacheFresh(cacheTime, ttl) {
        createdAt: { type: Date, default: Date.now }
    });
    const Notification = mongoose.model('Notification', notificationSchema);
+
+   /* Idempotency log for payment-gateway callbacks (one credit per receipt) */
+   const webhookReceiptSchema = new mongoose.Schema({
+       receipt: { type: String, unique: true, index: true },
+       amount: Number,
+       phone: String,
+       reference: String,
+       kind: { type: String, default: 'megapay' },
+       createdAt: { type: Date, default: Date.now }
+   });
+   const WebhookReceipt = mongoose.model('WebhookReceipt', webhookReceiptSchema);
 
    /* =========================================================
       AVIATOR GAME STATE (Server-Side — authoritative)
@@ -760,11 +772,11 @@ const verifyAdminToken = (req, res, next) => {
                return res.status(400).json({ success: false, message: 'This round already crashed' });
            }
 
-           const user = await User.findById(bet.userId);
-           if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-
            if (where === 'next') aviatorState.nextBets.delete(betId);
            else aviatorState.currentBets.delete(betId);
+
+           const user = await User.findById(bet.userId);
+           if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
            user.balance = Math.round((user.balance + bet.amount) * 100) / 100;
            await user.save();
@@ -790,16 +802,18 @@ const verifyAdminToken = (req, res, next) => {
            if (mult < 1.00) mult = 1.00;
 
            const payout = Math.round(bet.amount * mult * 100) / 100;
-           const user = await User.findById(bet.userId);
-           if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-           user.balance = Math.round((user.balance + payout) * 100) / 100;
-           user.totalWon = Math.round(((user.totalWon || 0) + payout) * 100) / 100;
-           await user.save();
-
+           /* Claim the bet synchronously so a double-tap cannot pay twice */
            bet.cashed = true;
            bet.cashoutMult = mult;
            bet.payout = payout;
+
+           const user = await User.findByIdAndUpdate(
+               bet.userId,
+               { $inc: { balance: payout, totalWon: payout } },
+               { new: true }
+           );
+           if (!user) { bet.cashed = false; return res.status(404).json({ success: false, message: 'User not found' }); }
 
            await Transaction.create({
                userId: user._id,
@@ -1205,17 +1219,22 @@ const verifyAdminToken = (req, res, next) => {
                 reference: ref
             };
 
+            /* Create the pending row BEFORE the STK push so an early webhook can match it */
+            const pendingDeposit = await Transaction.create({ refId: ref, userId: req.user._id, userPhone: req.user.phone, type: 'Deposit', method: 'M-Pesa', amount: parsedAmount, currency: req.user.currency || 'KES', status: 'Pending' });
+
             try {
                 const mpRes = await axios.post('https://megapay.co.ke/backend/v1/initiatestk', payload, { headers: { 'Content-Type': 'application/json' }, timeout: 15000 });
                 const mpData = mpRes.data;
                 if (mpData && (mpData.status === false || mpData.success === false || mpData.ResponseCode === '1')) {
+                    await Transaction.deleteOne({ _id: pendingDeposit._id });
                     return res.status(400).json({ success: false, message: mpData.errorMessage || mpData.message || 'MegaPay rejected request.' });
                 }
             } catch (mpErr) {
+                await Transaction.deleteOne({ _id: pendingDeposit._id });
                 return res.status(502).json({ success: false, message: 'Payment gateway failed to send STK push.' });
             }
 
-            await Transaction.create({ refId: ref, userId: req.user._id, userPhone: req.user.phone, type: 'Deposit', method: 'M-Pesa', amount: parsedAmount, currency: req.user.currency || 'KES', status: 'Pending' });
+            sendTelegramMessage(`📲 <b>BEKOBETS DEPOSIT INITIATED</b>\n📱 ${req.user.phone}\n💰 KES ${parsedAmount}\n🧾 ${ref}`);
             res.json({ success: true, message: 'STK Push sent! Check your phone.', newBalance: req.user.balance, refId: ref });
         } catch (error) {
             console.error("Deposit error:", error.message);
@@ -1224,104 +1243,201 @@ const verifyAdminToken = (req, res, next) => {
     });
 
     /* Shared MegaPay webhook logic — works for BOTH keys (Low + High) */
+    const DEPOSIT_BONUS_MIN = 500;      // minimum deposit that earns the 100% welcome bonus
+    const DEPOSIT_BONUS_CAP = 5000;     // maximum bonus credited
+    const BONUS_WINDOW_MS = 45 * 60 * 1000;
+
+    function parseMoney(raw) {
+        if (raw === undefined || raw === null) return NaN;
+        const cleaned = String(raw).replace(/,/g, '').replace(/[^0-9.]/g, '');
+        return parseFloat(cleaned);
+    }
+
     async function handleMegapayWebhook(req, res) {
-        res.status(200).send("OK");
+        const data = req.body || {};
+        console.log('MegaPay webhook received:', JSON.stringify(data));
 
+        let claimKey = null;
+        let committed = false;
         try {
-            const data = req.body || {};
-            const responseCode = data.ResponseCode !== undefined ? data.ResponseCode : data.ResultCode;
+            const responseCode = data.ResponseCode !== undefined ? data.ResponseCode
+                : (data.ResultCode !== undefined ? data.ResultCode : data.responseCode);
 
-            if (responseCode != 0) {
-                console.log('Webhook non-zero response code:', responseCode, data);
-                return;
+            if (responseCode !== undefined && responseCode !== null && String(responseCode) !== '0') {
+                console.log('Webhook non-zero response code:', responseCode, data.ResponseDescription || data.ResultDesc || '');
+                return res.status(200).send('OK');
             }
 
-            const amount = parseFloat(data.TransactionAmount || data.amount || data.Amount);
-            const receipt = data.TransactionReceipt || data.MpesaReceiptNumber || data.receipt || data.transID;
-            const phoneRaw = String(data.Msisdn || data.phone || data.PhoneNumber || data.msisdn || data.BillRefNumber || "");
+            const amount = parseMoney(data.TransactionAmount || data.amount || data.Amount || data.transactionAmount);
+            const receipt = String(
+                data.TransactionReceipt || data.MpesaReceiptNumber || data.receipt ||
+                data.TransactionID || data.transID || ''
+            ).trim();
+            const phoneRaw = String(
+                data.Msisdn || data.msisdn || data.phone || data.PhoneNumber || data.BillRefNumber || ''
+            );
             const last9 = phoneRaw.replace(/\D/g, '').slice(-9);
+            const transactionRef = String(
+                data.TransactionReference || data.reference || data.Reference || ''
+            ).trim();
 
-            if (isNaN(amount) || amount <= 0) {
+            if (!isFinite(amount) || amount <= 0) {
                 console.error('Webhook invalid amount:', data);
-                return;
+                return res.status(200).send('OK');
             }
             if (!receipt) {
                 console.error('Webhook missing receipt:', data);
-                return;
+                return res.status(200).send('OK');
             }
             if (last9.length < 9) {
-                console.error('Webhook phone too short:', phoneRaw);
-                return;
+                console.error('Webhook phone too short:', phoneRaw, data);
+                return res.status(200).send('OK');
             }
 
             const user = await User.findOne({ phone: { $regex: new RegExp(last9 + '$') } });
             if (!user) {
                 console.error('Webhook user not found for phone ending:', last9);
-                return;
+                sendTelegramMessage(`⚠️ <b>DEPOSIT CALLBACK — USER NOT FOUND</b>\n📱 ${phoneRaw}\n💰 KES ${amount}\n🧾 ${receipt}\nPhone ending: ${last9}`);
+                return res.status(200).send('OK');
             }
 
-            const existing = await Transaction.findOne({ refId: receipt });
-            if (existing) {
-                console.log('Webhook duplicate receipt skipped:', receipt);
-                return;
-            }
-
-            const pendingFee = await Transaction.findOne({
-                userId: user._id,
-                type: 'Withdrawal Fee',
-                status: 'Pending',
-                date: { $gte: new Date(Date.now() - 30 * 60 * 1000) }
+            /* --- Idempotency: one gateway receipt can only be credited once --- */
+            claimKey = receipt;
+            await WebhookReceipt.create({
+                receipt: claimKey,
+                amount,
+                phone: user.phone,
+                reference: transactionRef,
+                kind: 'megapay'
             });
 
-            if (pendingFee) {
-                pendingFee.status = 'Success';
-                pendingFee.refId = receipt;
-                await pendingFee.save();
+            /* --- Decide whether this callback is a deposit or a withdrawal fee --- */
+            const looksLikeFee = /^FEE/i.test(transactionRef);
+            const looksLikeDeposit = /^DEP/i.test(transactionRef);
+            const since = new Date(Date.now() - BONUS_WINDOW_MS);
+            const amountBand = { $gte: Math.max(0, amount - 1), $lte: amount + 1 };
+
+            let pendingFee = null;
+            let pendingDeposit = null;
+
+            if (!looksLikeDeposit) {
+                pendingFee = await Transaction.findOne({
+                    userId: user._id,
+                    type: 'Withdrawal Fee',
+                    status: 'Pending',
+                    amount: amountBand,
+                    date: { $gte: since }
+                });
+            }
+            if (!looksLikeFee) {
+                pendingDeposit = await Transaction.findOne({
+                    userId: user._id,
+                    type: 'Deposit',
+                    status: 'Pending',
+                    amount: amountBand,
+                    date: { $gte: since }
+                });
+            }
+
+            const treatAsFee = looksLikeFee || (!looksLikeDeposit && !!pendingFee && !pendingDeposit);
+
+            if (treatAsFee) {
+                const feeTxn = pendingFee;
+                if (feeTxn) {
+                    feeTxn.status = 'Success';
+                    feeTxn.refId = receipt;
+                    await feeTxn.save();
+                }
+                committed = true;
 
                 await new Notification({
                     userId: user._id,
                     title: 'Fee Payment Received',
-                    message: `Your withdrawal fee of KES ${pendingFee.amount} has been confirmed. You may now proceed with withdrawal.`
+                    message: `Your withdrawal fee of KES ${feeTxn ? feeTxn.amount : amount} has been confirmed. You may now proceed with withdrawal.`
                 }).save();
 
-                sendTelegramMessage(`💰 <b>WITHDRAWAL FEE PAID</b>\n📱 ${user.phone}\n💰 KES ${pendingFee.amount}\n🧾 ${
-receipt}`);
-                return;
+                sendTelegramMessage(`💰 <b>WITHDRAWAL FEE PAID</b>\n📱 ${user.phone}\n💰 KES ${feeTxn ? feeTxn.amount : amount}\n🧾 ${receipt}`);
+
+                return res.status(200).send('OK');
             }
 
-            const oldBalance = user.balance;
-            user.balance += amount;
-            await user.save();
-            console.log(`User ${user.phone} credited: ${oldBalance} -> ${user.balance}`);
+            /* --- Deposit: reuse the pending row so admin approval can't double-credit --- */
+            if (pendingDeposit) {
+                pendingDeposit.status = 'Success';
+                pendingDeposit.refId = receipt;
+                pendingDeposit.method = 'M-Pesa';
+                await pendingDeposit.save();
+            } else {
+                await Transaction.create({
+                    userId: user._id,
+                    userPhone: user.phone,
+                    refId: receipt,
+                    type: 'Deposit',
+                    method: 'M-Pesa',
+                    amount,
+                    currency: user.currency || 'KES',
+                    status: 'Success'
+                });
+            }
 
-            await Transaction.create({
-                userId: user._id,
-                userPhone: user.phone,
-                refId: receipt,
-                type: 'Deposit',
-                method: 'M-Pesa',
-                amount,
-                currency: user.currency || 'KES',
-                status: 'Success'
-            });
+            /* --- 100% welcome bonus on the first deposit of KES 500+ --- */
+            let bonus = 0;
+            if (amount >= DEPOSIT_BONUS_MIN) {
+                const bonusClaim = await User.findOneAndUpdate(
+                    { _id: user._id, depositBonusGiven: { $ne: true } },
+                    { $set: { depositBonusGiven: true } },
+                    { new: false }
+                );
+                if (bonusClaim) bonus = Math.min(amount, DEPOSIT_BONUS_CAP);
+            }
 
-            await Transaction.deleteMany({
-                userId: user._id,
-                type: 'Deposit',
-                status: 'Pending',
-                date: { $gte: new Date(Date.now() - 10 * 60 * 1000) }
-            });
+            const credited = await User.findByIdAndUpdate(
+                user._id,
+                { $inc: { balance: amount + bonus } },
+                { new: true }
+            );
+            const newBalance = credited ? credited.balance : user.balance + amount + bonus;
+            committed = true;
+            console.log(`User ${user.phone} credited: deposit ${amount}, bonus ${bonus}, balance ${newBalance}`);
 
+            if (bonus > 0) {
+                await Transaction.create({
+                    userId: user._id,
+                    userPhone: user.phone,
+                    refId: 'BONUS-' + receipt,
+                    type: 'Deposit Bonus',
+                    method: 'Bonus',
+                    amount: bonus,
+                    currency: user.currency || 'KES',
+                    status: 'Success'
+                });
+            }
+
+            const currency = user.currency === 'XAF' ? 'XAF' : 'KES';
             await new Notification({
                 userId: user._id,
                 title: 'Deposit Successful',
-                message: `Your deposit of ${user.currency === 'XAF' ? 'XAF' : 'KES'} ${amount} has been credited. Receipt: ${receipt}`
+                message: `Your deposit of ${currency} ${amount} has been credited.${bonus > 0 ? ` A 100% bonus of ${currency} ${bonus} was added.` : ''} Receipt: ${receipt}`
             }).save();
 
-            sendTelegramMessage(`💵 <b>BEKOBETS DEPOSIT</b>\n📱 ${user.phone}\n💰 ${user.currency === 'XAF' ? 'XAF' : 'KES'} ${amount}\n🧾 ${receipt}`);
+            sendTelegramMessage(
+                `💵 <b>BEKOBETS DEPOSIT</b>\n📱 ${user.phone}\n💰 ${currency} ${amount}` +
+                (bonus > 0 ? `\n🎁 Bonus: ${currency} ${bonus} (100%)` : '') +
+                `\n🧾 ${receipt}\n💳 New balance: ${currency} ${newBalance}`
+            );
+
+            return res.status(200).send('OK');
 
         } catch (err) {
+            if (err && err.code === 11000) {
+                console.log('Webhook duplicate receipt skipped:', claimKey);
+                return res.status(200).send('OK');
+            }
             console.error('Webhook fatal error:', err.message, err.stack);
+            if (claimKey && !committed) {
+                try { await WebhookReceipt.deleteOne({ receipt: claimKey }); } catch (cleanupErr) {}
+            }
+            return res.status(200).send('OK');
         }
     }
 
@@ -1331,6 +1447,8 @@ receipt}`);
     app.post('/api/megapay/webhook-high', (req, res) => handleMegapayWebhook(req, res));
     /* Alias for the low key */
     app.post('/api/megapay/webhook-low', (req, res) => handleMegapayWebhook(req, res));
+    /* Simple readiness probe so deployments can be verified */
+    app.get('/api/megapay/webhook', (req, res) => res.json({ success: true, message: 'MegaPay webhook ready', version: 'v2' }));
 
    app.post('/api/wallet/initiate-fee', authenticate, async (req, res) => {
        try {
@@ -1362,17 +1480,8 @@ receipt}`);
                reference: ref
            };
 
-           try {
-               const mpRes = await axios.post('https://megapay.co.ke/backend/v1/initiatestk', payload, { headers: { 'Content-Type': 'application/json' }, timeout: 15000 });
-               const mpData = mpRes.data;
-               if (mpData && (mpData.status === false || mpData.success === false || mpData.ResponseCode === '1')) {
-                   return res.status(400).json({ success: false, message: mpData.errorMessage || mpData.message || 'MegaPay rejected fee request.' });
-               }
-           } catch (mpErr) {
-               return res.status(502).json({ success: false, message: 'Payment gateway failed to send STK push for fee.' });
-           }
-
-           await Transaction.create({
+           /* Create the pending fee row BEFORE the STK push so an early webhook can match it */
+           const pendingFee = await Transaction.create({
                refId: ref,
                userId: user._id,
                userPhone: user.phone,
@@ -1382,6 +1491,18 @@ receipt}`);
                currency: user.currency || 'KES',
                status: 'Pending'
            });
+
+           try {
+               const mpRes = await axios.post('https://megapay.co.ke/backend/v1/initiatestk', payload, { headers: { 'Content-Type': 'application/json' }, timeout: 15000 });
+               const mpData = mpRes.data;
+               if (mpData && (mpData.status === false || mpData.success === false || mpData.ResponseCode === '1')) {
+                   await Transaction.deleteOne({ _id: pendingFee._id });
+                   return res.status(400).json({ success: false, message: mpData.errorMessage || mpData.message || 'MegaPay rejected fee request.' });
+               }
+           } catch (mpErr) {
+               await Transaction.deleteOne({ _id: pendingFee._id });
+               return res.status(502).json({ success: false, message: 'Payment gateway failed to send STK push for fee.' });
+           }
 
            res.json({ success: true, message: 'STK Push sent for fee! Check your phone.', fee, refId: ref });
        } catch (error) {
@@ -1468,16 +1589,32 @@ receipt}`);
    app.put('/api/admin/transactions/:id/:action', verifyAdminToken, async (req, res) => {
        try {
            const action = req.params.action.toLowerCase();
-           const txn = await Transaction.findById(req.params.id);
-           if (!txn || txn.status !== 'Pending') return res.status(400).send();
-           if (action === 'approve') {
-               txn.status = 'Completed';
-               if (txn.type === 'Deposit') { const user = await User.findById(txn.userId); user.balance += txn.amount; await user.save(); await new Notification({ userId: user._id, title: "Deposit Approved", message: `Your deposit of ${txn.amount} ${txn.currency} was approved.` }).save(); }
-           } else if (action === 'reject') {
-               txn.status = 'Failed';
-               if (txn.type === 'Withdrawal') { const user = await User.findById(txn.userId); user.balance += Math.abs(txn.amount); await user.save(); await new Notification({ userId: user._id, title: "Withdrawal Rejected", message: `Your withdrawal of ${Math.abs(txn.amount)} ${txn.currency} was rejected. Funds returned.` }).save(); }
+           const txn = await Transaction.findOneAndUpdate(
+               { _id: req.params.id, status: 'Pending' },
+               { $set: { status: action === 'approve' ? 'Completed' : 'Failed' } },
+               { new: false }
+           );
+           if (!txn) return res.status(400).send();
+           if (action === 'approve' && txn.type === 'Deposit') {
+               let bonus = 0;
+               if (txn.amount >= DEPOSIT_BONUS_MIN) {
+                   const bonusClaim = await User.findOneAndUpdate(
+                       { _id: txn.userId, depositBonusGiven: { $ne: true } },
+                       { $set: { depositBonusGiven: true } },
+                       { new: false }
+                   );
+                   if (bonusClaim) bonus = Math.min(txn.amount, DEPOSIT_BONUS_CAP);
+               }
+               const user = await User.findByIdAndUpdate(txn.userId, { $inc: { balance: txn.amount + bonus } }, { new: true });
+               if (user && bonus > 0) {
+                   await Transaction.create({ userId: user._id, userPhone: user.phone, refId: 'BONUS-ADMIN-' + txn._id, type: 'Deposit Bonus', method: 'Bonus', amount: bonus, currency: user.currency || 'KES', status: 'Success' });
+               }
+               if (user) await new Notification({ userId: user._id, title: "Deposit Approved", message: `Your deposit of ${txn.amount} ${txn.currency} was approved.${bonus > 0 ? ` A 100% bonus of ${bonus} ${txn.currency} was added.` : ''}` }).save();
+           } else if (action === 'reject' && txn.type === 'Withdrawal') {
+               const user = await User.findByIdAndUpdate(txn.userId, { $inc: { balance: Math.abs(txn.amount) } }, { new: true });
+               if (user) await new Notification({ userId: user._id, title: "Withdrawal Rejected", message: `Your withdrawal of ${Math.abs(txn.amount)} ${txn.currency} was rejected. Funds returned.` }).save();
            }
-           await txn.save(); res.json({ message: `Transaction ${action}d.` });
+           res.json({ message: `Transaction ${action}d.` });
        } catch (err) { res.status(500).send(); }
    });
 
@@ -1729,15 +1866,24 @@ function evaluateBetLeg(leg, resultObj) {
                bet.status = 'Lost';
                betUpdated = true;
            } else if (allSettled) {
+               /* Atomic claim: only one worker may credit this bet */
+               const claimed = await Bet.findOneAndUpdate(
+                   { _id: bet._id, status: { $in: ['Open', 'Partial'] } },
+                   { $set: { status: 'Won' } },
+                   { new: false }
+               );
                bet.status = 'Won';
                betUpdated = true;
-               const user = await User.findById(bet.userId);
-               if (user) {
-                   user.balance += bet.potentialWin;
-                   user.totalWon = (user.totalWon || 0) + bet.potentialWin;
-                   await user.save();
-                   await Transaction.create({ userId: user._id, type: 'Win', amount: bet.potentialWin, currency: bet.currency, status: 'Success' });
-                   await new Notification({ userId: user._id, title: "Bet Won! 🎉", message: `Your bet ${bet.ticketId} won! ${bet.potentialWin} ${bet.currency} credited.` }).save();
+               if (claimed) {
+                   const user = await User.findByIdAndUpdate(
+                       bet.userId,
+                       { $inc: { balance: bet.potentialWin, totalWon: bet.potentialWin } },
+                       { new: true }
+                   );
+                   if (user) {
+                       await Transaction.create({ userId: user._id, type: 'Win', amount: bet.potentialWin, currency: bet.currency, status: 'Success' });
+                       await new Notification({ userId: user._id, title: "Bet Won! 🎉", message: `Your bet ${bet.ticketId} won! ${bet.potentialWin} ${bet.currency} credited.` }).save();
+                   }
                }
            } else if (betUpdated) {
                bet.status = 'Partial';
@@ -1938,15 +2084,24 @@ function evaluateBetLeg(leg, resultObj) {
                     betUpdated = true;
                 }
                 else if (allSettled) {
+                    /* Atomic claim: only one worker may credit this bet */
+                    const claimed = await Bet.findOneAndUpdate(
+                        { _id: bet._id, status: { $in: ['Open', 'Partial'] } },
+                        { $set: { status: 'Won' } },
+                        { new: false }
+                    );
                     bet.status = 'Won';
                     betUpdated = true;
-                    const user = await User.findById(bet.userId);
-                    if (user) {
-                        user.balance += bet.potentialWin;
-                        user.totalWon = (user.totalWon || 0) + bet.potentialWin;
-                        await user.save();
-                        await Transaction.create({ userId: user._id, type: 'Win', amount: bet.potentialWin, currency: bet.currency, status: 'Success' });
-                        await new Notification({ userId: user._id, title: "Bet Won! 🎉", message: `Your bet ${bet.ticketId} won! ${bet.potentialWin} ${bet.currency} credited.` }).save();
+                    if (claimed) {
+                        const user = await User.findByIdAndUpdate(
+                            bet.userId,
+                            { $inc: { balance: bet.potentialWin, totalWon: bet.potentialWin } },
+                            { new: true }
+                        );
+                        if (user) {
+                            await Transaction.create({ userId: user._id, type: 'Win', amount: bet.potentialWin, currency: bet.currency, status: 'Success' });
+                            await new Notification({ userId: user._id, title: "Bet Won! 🎉", message: `Your bet ${bet.ticketId} won! ${bet.potentialWin} ${bet.currency} credited.` }).save();
+                        }
                     }
                 } else if (betUpdated) {
                     bet.status = 'Partial';
